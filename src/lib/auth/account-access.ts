@@ -1,0 +1,199 @@
+// src/lib/auth/account-access.ts
+// Centralized, database-backed account validation used by getCurrentUser(),
+// getCurrentStudentId(), and loginAction().
+//
+// Security model:
+//   - Database status is the authoritative source of truth for Students and
+//     Instructors (ACTIVE required; SOFT_DELETED and DELETING are denied).
+//   - SuperAdmin has no status column and requires an existing SuperAdmin row.
+//   - Missing, ambiguous, invalid-role, or unverifiable (DB error) records
+//     always fail closed.
+//   - Student ID (login code, e.g. "NST1001") is never confused with the
+//     Supabase Auth UUID. Because Student does not have an authUserId column
+//     in the current schema, Student resolution uses the normalized email
+//     bridge with a single-match case-insensitive fallback for legacy rows.
+
+import type { AccountStatus } from "@/generated/prisma/client";
+import type { UserRole } from "@/types/types";
+import { normalizeEmail } from "@/lib/auth/normalize-email";
+
+const VALID_ROLES = new Set<UserRole>(["super_admin", "instructor", "student"]);
+
+export function isValidUserRole(value: unknown): value is UserRole {
+    return typeof value === "string" && VALID_ROLES.has(value as UserRole);
+}
+
+export interface AccountAccessDb {
+    student: {
+        findUnique: (args: {
+            where: { email: string };
+            select: { id: true; status: true };
+        }) => Promise<{ id: string; status: AccountStatus } | null>;
+        findMany: (args: {
+            where: { email: { equals: string; mode: "insensitive" } };
+            select: { id: true; status: true };
+            take: number;
+        }) => Promise<{ id: string; status: AccountStatus }[]>;
+    };
+    instructor: {
+        findUnique: (args: {
+            where: { id: string };
+            select: { id: true; status: true };
+        }) => Promise<{ id: string; status: AccountStatus } | null>;
+    };
+    superAdmin: {
+        findUnique: (args: {
+            where: { id: string };
+            select: { id: true };
+        }) => Promise<{ id: string } | null>;
+    };
+}
+
+export type AccountAccessFailureReason =
+    | "invalid_role"
+    | "missing_email"
+    | "missing"
+    | "ambiguous"
+    | "inactive"
+    | "error";
+
+export type AccountAccessResult =
+    | {
+          allowed: true;
+          role: "student";
+          dbId: string; // Student login code (students.id), NOT Auth UUID
+          status: "ACTIVE";
+      }
+    | {
+          allowed: true;
+          role: "instructor";
+          dbId: string; // Instructor UUID (instructors.id === Auth UUID)
+          status: "ACTIVE";
+      }
+    | {
+          allowed: true;
+          role: "super_admin";
+          dbId: string; // SuperAdmin UUID (super_admins.id === Auth UUID)
+      }
+    | {
+          allowed: false;
+          reason: AccountAccessFailureReason;
+      };
+
+async function resolveStudentRecordByEmail(
+    db: AccountAccessDb,
+    normalizedEmail: string
+): Promise<
+    | { kind: "found"; record: { id: string; status: AccountStatus } }
+    | { kind: "missing" }
+    | { kind: "ambiguous" }
+> {
+    // Fast exact match against the unique email index.
+    const exact = await db.student.findUnique({
+        where: { email: normalizedEmail },
+        select: { id: true, status: true },
+    });
+
+    if (exact) {
+        return { kind: "found", record: exact };
+    }
+
+    // Legacy safety net for rows stored with mixed casing. Fails closed if
+    // more than one row matches case-insensitively.
+    const legacy = await db.student.findMany({
+        where: { email: { equals: normalizedEmail, mode: "insensitive" } },
+        select: { id: true, status: true },
+        take: 2,
+    });
+
+    if (legacy.length === 1) {
+        return { kind: "found", record: legacy[0] };
+    }
+
+    if (legacy.length > 1) {
+        return { kind: "ambiguous" };
+    }
+
+    return { kind: "missing" };
+}
+
+export async function verifyAccountAccess(
+    db: AccountAccessDb,
+    params: {
+        authUserId: string;
+        email: string | null | undefined;
+        role: unknown;
+    }
+): Promise<AccountAccessResult> {
+    if (!isValidUserRole(params.role)) {
+        return { allowed: false, reason: "invalid_role" };
+    }
+
+    const email = normalizeEmail(params.email ?? "");
+    if (!email) {
+        return { allowed: false, reason: "missing_email" };
+    }
+
+    try {
+        if (params.role === "student") {
+            const resolved = await resolveStudentRecordByEmail(db, email);
+
+            if (resolved.kind !== "found") {
+                return { allowed: false, reason: resolved.kind };
+            }
+
+            if (resolved.record.status !== "ACTIVE") {
+                return { allowed: false, reason: "inactive" };
+            }
+
+            return {
+                allowed: true,
+                role: "student",
+                dbId: resolved.record.id,
+                status: "ACTIVE",
+            };
+        }
+
+        if (params.role === "instructor") {
+            const instructor = await db.instructor.findUnique({
+                where: { id: params.authUserId },
+                select: { id: true, status: true },
+            });
+
+            if (!instructor) {
+                return { allowed: false, reason: "missing" };
+            }
+
+            if (instructor.status !== "ACTIVE") {
+                return { allowed: false, reason: "inactive" };
+            }
+
+            return {
+                allowed: true,
+                role: "instructor",
+                dbId: instructor.id,
+                status: "ACTIVE",
+            };
+        }
+
+        // super_admin: no AccountStatus column; verify row exists.
+        const superAdmin = await db.superAdmin.findUnique({
+            where: { id: params.authUserId },
+            select: { id: true },
+        });
+
+        if (!superAdmin) {
+            return { allowed: false, reason: "missing" };
+        }
+
+        return {
+            allowed: true,
+            role: "super_admin",
+            dbId: superAdmin.id,
+        };
+    } catch {
+        // Fail closed if the database cannot verify identity or status.
+        return { allowed: false, reason: "error" };
+    }
+}
+

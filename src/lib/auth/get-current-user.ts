@@ -7,6 +7,7 @@ import { UserRole } from "@/types/types";
 import { PrismaClient } from "@/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { normalizeEmail } from "@/lib/auth/normalize-email";
+import { verifyAccountAccess } from "@/lib/auth/account-access";
 
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
 const prisma = new PrismaClient({ adapter });
@@ -17,71 +18,72 @@ export interface CurrentUser {
     role: UserRole;
 }
 
-export async function getCurrentUser(): Promise<CurrentUser | null> {
-    const supabase = await createClient();
-
-    const {
-        data: { user },
-        error,
-    } = await supabase.auth.getUser();
-
-    if (error || !user) {
-        return null;
+    interface VerifiedSession {
+        user: CurrentUser;
+        dbId: string;
     }
 
-    const role = user.app_metadata?.role as UserRole | undefined;
+    async function resolveVerifiedSession(): Promise<VerifiedSession | null> {
+        const supabase = await createClient();
 
-    if (!role) {
-        // A logged-in user with no role assigned is a data integrity problem
-        // Treat it as "not authenticated" rather than guessing
-        return null;
-    }
+        const {
+            data: { user },
+            error,
+        } = await supabase.auth.getUser();
 
-    return {
-        id: user.id,
-        email: normalizeEmail(user.email!),
-        role,
-    };
-}
+        if (error || !user) {
+            return null;
+        }
 
-// IMPORTANT: For students, the Supabase Auth user id (a UUID) is NOT the
-// same as the `id` column in the `students` table (which is the student's
-// login code, e.g. "NST-1001" - see create-student.ts). Every server-side
-// query that needs the real students-table id (to read/write ST balances,
-// submissions, attendance, hint unlocks, etc.) must resolve it through
-// this function - bridging via the unique `email` column - rather than
-// assuming CurrentUser.id can be used directly as a Student foreign key.
-//
-// SuperAdmin and Instructor do NOT have this mismatch (their tables use
-// the Supabase Auth id directly), so this helper is student-specific.
-export async function getCurrentStudentId(): Promise<string | null> {
-    const user = await getCurrentUser();
+        const email = normalizeEmail(user.email ?? "");
+        if (!email) {
+            return null;
+        }
 
-    if (!user || user.role !== "student") {
-        return null;
-    }
+            // Database status is the authoritative source of truth. A valid Supabase
+            // JWT is rejected if the corresponding DB row is missing or not ACTIVE
+            // (for Students and Instructors).
+            const access = await verifyAccountAccess(prisma, {
+                authUserId: user.id,
+                email,
+                role: user.app_metadata?.role,
+            });
 
-    // user.email is already normalized by getCurrentUser(). Exact match first
-    // (fast, uses the unique index) - this is the path every correctly
-    // normalized row takes.
-    const exact = await prisma.student.findUnique({
-        where: { email: user.email },
-        select: { id: true },
-    });
+            if (!access.allowed) {
+                return null;
+            }
 
-    if (exact) {
-        return exact.id;
-    }
+            return {
+                user: {
+                    id: user.id,
+                    email,
+                    role: access.role,
+                },
+                dbId: access.dbId,
+            };
+        }
 
-    // Safety net for legacy rows that were stored with different casing
-    // (e.g. "Student@Gmail.com") and have not been migrated yet. Case-
-    // insensitive match, but only trusted when it is unambiguous: if two
-    // rows differ only by case we fail closed rather than guess an identity.
-    const legacy = await prisma.student.findMany({
-        where: { email: { equals: user.email, mode: "insensitive" } },
-        select: { id: true },
-        take: 2,
-    });
+        export async function getCurrentUser(): Promise<CurrentUser | null> {
+            const session = await resolveVerifiedSession();
+            return session ? session.user : null;
+        }
 
-    return legacy.length === 1 ? legacy[0].id : null;
-}
+        // IMPORTANT: For students, the Supabase Auth user id (a UUID) is NOT the
+        // same as the `id` column in the `students` table (which is the student's
+        // login code, e.g. "NST-1001" - see create-student.ts). Every server-side
+        // query that needs the real students-table id (to read/write ST balances,
+        // submissions, attendance, hint unlocks, etc.) must resolve it through
+        // this function - bridging via the unique `email` column - rather than
+        // assuming CurrentUser.id can be used directly as a Student foreign key.
+        //
+        // SuperAdmin and Instructor do NOT have this mismatch (their tables use
+        // the Supabase Auth id directly), so this helper is student-specific.
+        export async function getCurrentStudentId(): Promise<string | null> {
+            const session = await resolveVerifiedSession();
+
+                if (!session || session.user.role !== "student") {
+                    return null;
+                }
+
+                return session.dbId;
+            }
