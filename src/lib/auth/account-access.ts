@@ -184,3 +184,93 @@ export async function verifyAccountAccess(
     }
 }
 
+const DESTINATION_BY_ROLE: Record<UserRole, string> = {
+    super_admin: "/super-admin",
+    instructor: "/instructor",
+    student: "/student",
+};
+
+export type LoginVerificationResult =
+    | {
+          allowed: true;
+          role: UserRole;
+          dbId: string;
+          destination: string;
+      }
+    | {
+          allowed: false;
+          reason: AccountAccessFailureReason;
+          error: string;
+      };
+
+/**
+ * Post-Supabase-Auth verification helper shared by loginAction() and tests.
+ * Always calls signOut() before returning a rejection so inactive or invalid
+ * accounts are never left with a usable authenticated session.
+ */
+export async function verifyLoginAndResolveDestination(params: {
+    db: AccountAccessDb;
+    authUser: {
+        id: string;
+        email?: string | null;
+        app_metadata?: Record<string, unknown> | null;
+    } | null | undefined;
+    signOut: () => Promise<unknown>;
+}): Promise<LoginVerificationResult> {
+    const safeSignOut = async () => {
+        try {
+            await params.signOut();
+        } catch {
+            // Fail closed: still reject login even if signOut throws.
+        }
+    };
+
+    if (!params.authUser) {
+        await safeSignOut();
+        return {
+            allowed: false,
+            reason: "missing",
+            error: "This account is not properly configured. Please contact support.",
+        };
+    }
+
+    const access = await verifyAccountAccess(params.db, {
+        authUserId: params.authUser.id,
+        email: params.authUser.email,
+        role: params.authUser.app_metadata?.role,
+    });
+
+    if (!access.allowed) {
+        await safeSignOut();
+
+        if (access.reason === "inactive") {
+            return {
+                allowed: false,
+                reason: access.reason,
+                error: "This account is currently deactivated. Please contact support.",
+            };
+        }
+
+        if (access.reason === "error") {
+            return {
+                allowed: false,
+                reason: access.reason,
+                error: "Unable to verify your account right now. Please try again.",
+            };
+        }
+
+        return {
+            allowed: false,
+            reason: access.reason,
+            error: "This account is not properly configured. Please contact support.",
+        };
+    }
+
+    return {
+        allowed: true,
+        role: access.role,
+        dbId: access.dbId,
+        destination: DESTINATION_BY_ROLE[access.role],
+    };
+}
+

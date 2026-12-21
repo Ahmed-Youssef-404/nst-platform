@@ -7,6 +7,7 @@ import type { AccountStatus } from "@/generated/prisma/client";
 import {
     isValidUserRole,
     verifyAccountAccess,
+    verifyLoginAndResolveDestination,
     type AccountAccessDb,
 } from "@/lib/auth/account-access";
 
@@ -343,6 +344,122 @@ async function runTests() {
         { allowed: false, reason: "missing" }
     );
     console.log("PASS 6: Cross-role isolation & Student Code / Auth UUID separation");
+
+    // -----------------------------------------------------------------------
+    // Login verification flow & session revocation on rejection
+    // -----------------------------------------------------------------------
+    const loginDb = createMockDb({
+        students: [
+            { id: "NST2001", email: "s-active@nst.dev", status: "ACTIVE" },
+            { id: "NST2002", email: "s-soft@nst.dev", status: "SOFT_DELETED" },
+            { id: "NST2003", email: "s-deleting@nst.dev", status: "DELETING" },
+            { id: "NST2004", email: "s-ambig@nst.dev", status: "ACTIVE" },
+            { id: "NST2005", email: "S-AMBIG@nst.dev", status: "ACTIVE" },
+        ],
+        instructors: [
+            { id: "i-active", status: "ACTIVE" },
+            { id: "i-soft", status: "SOFT_DELETED" },
+        ],
+        superAdmins: [{ id: "sa-active" }],
+    });
+
+    const expectLoginAllowed = async (
+        authUser: { id: string; email: string | null; app_metadata: { role: string } },
+        expectedDestination: string
+    ) => {
+        let signOutCalls = 0;
+        const result = await verifyLoginAndResolveDestination({
+            db: loginDb,
+            authUser,
+            signOut: async () => {
+                signOutCalls += 1;
+            },
+        });
+        assert.strictEqual(result.allowed, true);
+        if (result.allowed) {
+            assert.strictEqual(result.destination, expectedDestination);
+        }
+        assert.strictEqual(signOutCalls, 0, "signOut must not run on allowed login");
+    };
+
+    const expectLoginRejected = async (
+        db: AccountAccessDb,
+        authUser: { id: string; email: string | null; app_metadata: { role: string } } | null,
+        expectedReason: string,
+        signOutShouldThrow = false
+    ) => {
+        let signOutCalls = 0;
+        const result = await verifyLoginAndResolveDestination({
+            db,
+            authUser,
+            signOut: async () => {
+                signOutCalls += 1;
+                if (signOutShouldThrow) {
+                    throw new Error("Simulated signOut failure");
+                }
+            },
+        });
+        assert.strictEqual(result.allowed, false);
+        if (!result.allowed) {
+            assert.strictEqual(result.reason, expectedReason);
+        }
+        assert.strictEqual(signOutCalls, 1, "signOut must be called on rejected login");
+    };
+
+    // Allowed logins
+    await expectLoginAllowed(
+        { id: "auth-s1", email: "s-active@nst.dev", app_metadata: { role: "student" } },
+        "/student"
+    );
+    await expectLoginAllowed(
+        { id: "i-active", email: "i@nst.dev", app_metadata: { role: "instructor" } },
+        "/instructor"
+    );
+    await expectLoginAllowed(
+        { id: "sa-active", email: null, app_metadata: { role: "super_admin" } },
+        "/super-admin"
+    );
+
+    // Rejected logins (all must invoke signOut)
+    await expectLoginRejected(
+        loginDb,
+        { id: "auth-s2", email: "s-soft@nst.dev", app_metadata: { role: "student" } },
+        "inactive"
+    );
+    await expectLoginRejected(
+        loginDb,
+        { id: "auth-s3", email: "s-deleting@nst.dev", app_metadata: { role: "student" } },
+        "inactive"
+    );
+    await expectLoginRejected(
+        loginDb,
+        { id: "i-soft", email: "i-soft@nst.dev", app_metadata: { role: "instructor" } },
+        "inactive"
+    );
+    await expectLoginRejected(
+        loginDb,
+        { id: "auth-missing", email: "missing@nst.dev", app_metadata: { role: "student" } },
+        "missing"
+    );
+    await expectLoginRejected(
+        loginDb,
+        { id: "i-missing", email: "i-missing@nst.dev", app_metadata: { role: "instructor" } },
+        "missing"
+    );
+    await expectLoginRejected(
+        loginDb,
+        { id: "auth-ambig", email: "s-ambig@nst.dev", app_metadata: { role: "student" } },
+        "ambiguous"
+    );
+    await expectLoginRejected(loginDb, null, "missing");
+    await expectLoginRejected(
+        loginDb,
+        { id: "auth-s2", email: "s-soft@nst.dev", app_metadata: { role: "student" } },
+        "inactive",
+        true
+    );
+
+    console.log("PASS 7: Login verification allows ACTIVE/SuperAdmin and signs out all rejected logins");
 
     console.log("\nAll account access hardening tests passed.");
 }

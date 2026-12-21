@@ -5,9 +5,8 @@ import { createClient } from "@/lib/supabase/server";
 import { redirect } from "next/navigation";
 import { PrismaClient } from "@/generated/prisma/client";
 import { PrismaPg } from "@prisma/adapter-pg";
-import type { UserRole } from "@/types/types";
 import { normalizeEmail } from "@/lib/auth/normalize-email";
-import { verifyAccountAccess } from "@/lib/auth/account-access";
+import { verifyLoginAndResolveDestination } from "@/lib/auth/account-access";
 
 const adapter = new PrismaPg({ connectionString: process.env.DATABASE_URL });
 const prisma = new PrismaClient({ adapter });
@@ -33,54 +32,31 @@ export async function loginAction(input: LoginInput): Promise<LoginResult> {
         password,
     });
 
-    if (error) {
+    if (error || !data?.user) {
         return {
             success: false,
             error: "Invalid email or password.",
         };
     }
 
-    const access = await verifyAccountAccess(prisma, {
-        authUserId: data.user.id,
-        email: data.user.email,
-        role: data.user.app_metadata?.role,
+    const result = await verifyLoginAndResolveDestination({
+        db: prisma,
+        authUser: data.user,
+        signOut: () => supabase.auth.signOut(),
     });
 
-        if (!access.allowed) {
-            await supabase.auth.signOut();
-
-            if (access.reason === "inactive") {
-                return {
-                    success: false,
-                    error: "This account is currently deactivated. Please contact support.",
-                };
-            }
-
-            if (access.reason === "error") {
-                return {
-                    success: false,
-                    error: "Unable to verify your account right now. Please try again.",
-                };
-            }
-
-            return {
-                success: false,
-                error: "This account is not properly configured. Please contact support.",
-            };
-        }
-
-        // Redirect to the right dashboard based on role
-        const destinationByRole: Record<UserRole, string> = {
-            super_admin: "/super-admin",
-            instructor: "/instructor",
-            student: "/student",
+    if (!result.allowed) {
+        return {
+            success: false,
+            error: result.error,
         };
-
-        redirect(destinationByRole[access.role]);
     }
 
-    export async function logoutAction() {
-        const supabase = await createClient();
-        await supabase.auth.signOut();
-        return { success: true };
-    }
+    redirect(result.destination);
+}
+
+export async function logoutAction() {
+    const supabase = await createClient();
+    await supabase.auth.signOut();
+    return { success: true };
+}
