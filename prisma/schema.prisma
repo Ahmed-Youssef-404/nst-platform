@@ -24,19 +24,35 @@ model SuperAdmin {
 }
 
 // ============================================
+// ACCOUNT LIFECYCLE ENUM
+// ============================================
+// Tracks whether a Student or Instructor account can access the platform.
+// SuperAdmin accounts are intentionally excluded (not deletable here).
+
+enum AccountStatus {
+  ACTIVE
+  SOFT_DELETED
+  DELETING
+}
+
+// ============================================
 // INSTRUCTOR (كان اسمه Admin قبل كده)
 // ============================================
 
 model Instructor {
-  id        String   @id @default(uuid())
-  email     String   @unique
-  name      String
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
+  id          String        @id @default(uuid())
+  email       String        @unique
+  name        String
+  status      AccountStatus @default(ACTIVE)
+  deletedAt   DateTime?
+  deletedById String?
+  createdAt   DateTime      @default(now())
+  updatedAt   DateTime      @updatedAt
 
   // Relations
   instructorGroups InstructorGroup[]
 
+  @@index([status])
   @@map("instructors")
 }
 
@@ -45,18 +61,21 @@ model Instructor {
 // ============================================
 
 model Student {
-  id         String   @id // كود الطالب اللي بيستخدمه كـ"باسورد" - مش auto-generated
-  email      String   @unique
-  name       String
-  groupId    String
-  avgSt      Int      @default(50) // متوسط (Math.round) كل LevelStBalance.balance بتاعة الطالب عبر كل الـ Levels (المجمدة + الحالية) - عمود cache محسوب، بيتحدث atomically جوه applySTChange - INTERMEDIATE فقط، يفضل 50 لطالب BEGINNER (بيتجاهل)
-  beginnerSt Int? // BEGINNER فقط - رقم واحد بيتراكم طول الـ course كله، مفيش تجميد ولا متوسط زي levelSt (يبدأ بـ 50 عند إنشاء الحساب). null لطالب INTERMEDIATE
+  id           String        @id // كود الطالب اللي بيستخدمه كـ"باسورد" - مش auto-generated
+  email        String        @unique
+  name         String
+  groupId      String
+  avgSt        Int           @default(50) // متوسط (Math.round) كل LevelStBalance.balance بتاعة الطالب عبر كل الـ Levels (المجمدة + الحالية) - عمود cache محسوب، بيتحدث atomically جوه applySTChange - INTERMEDIATE فقط، يفضل 50 لطالب BEGINNER (بيتجاهل)
+  beginnerSt   Int? // BEGINNER فقط - رقم واحد بيتراكم طول الـ course كله، مفيش تجميد ولا متوسط زي levelSt (يبدأ بـ 50 عند إنشاء الحساب). null لطالب INTERMEDIATE
   avatarConfig Json? // Phase 1: Avatar customization settings (DiceBear Avataaars JSON config)
-  createdAt  DateTime @default(now())
-  updatedAt  DateTime @updatedAt
+  status       AccountStatus @default(ACTIVE)
+  deletedAt    DateTime?
+  deletedById  String?
+  createdAt    DateTime      @default(now())
+  updatedAt    DateTime      @updatedAt
 
   // Relations
-  group                   Group                    @relation(fields: [groupId], references: [id])
+  group                   Group                     @relation(fields: [groupId], references: [id])
   submissions             Submission[]
   hintUnlocks             HintUnlock[]
   attendance              Attendance[]
@@ -66,8 +85,94 @@ model Student {
   levelStBalances         LevelStBalance[] // INTERMEDIATE فقط
   weekResourceSubmissions WeekResourceSubmission[] // BEGINNER فقط
   sessionFeedbacks        SessionFeedback[]
+  suspensionWindows       StudentSuspensionWindow[]
 
+  @@index([status])
+  @@index([groupId, status])
   @@map("students")
+}
+
+// ============================================
+// STUDENT SUSPENSION WINDOW
+// ============================================
+// Records each period during which a Student was soft-deleted so deadline
+// reconciliation can skip penalties for tasks that expired while suspended.
+// Note: PostgreSQL enforces at most one open window (endedAt IS NULL) per
+// student via a partial unique index defined in the migration SQL.
+
+model StudentSuspensionWindow {
+  id        String    @id @default(uuid())
+  studentId String
+  startedAt DateTime  @default(now())
+  endedAt   DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  // Relations
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+
+  @@index([studentId, startedAt])
+  @@map("student_suspension_windows")
+}
+
+// ============================================
+// DELETED INSTRUCTOR SNAPSHOT
+// ============================================
+// Minimal identity record written in the same transaction as an Instructor
+// Hard Delete so historical scalar references (gradedBy, recordedBy, actorId,
+// reviewedBy) can still render "<name> (Deleted)" without keeping the full
+// Instructor account or any personal contact data.
+
+model DeletedInstructorSnapshot {
+  id        String   @id // Original Instructor UUID (not auto-generated)
+  name      String
+  deletedAt DateTime @default(now())
+
+  @@map("deleted_instructor_snapshots")
+}
+
+// ============================================
+// USER DELETION LOG
+// ============================================
+// Operational log for Hard Delete workflows supporting idempotent retries
+// across Storage, PostgreSQL, and Supabase Auth. Intentionally stores NO
+// email, name, or user activity data. `authUserId` is stored only as the
+// opaque Supabase Auth UUID needed to retry Auth deletion after a Student's
+// DB row has already been deleted.
+//
+// `@@unique([targetType, targetId])` guarantees one operational record per
+// deleted account and reserves hard-deleted Student Codes against reuse.
+
+enum UserDeletionTargetType {
+  STUDENT
+  INSTRUCTOR
+}
+
+enum UserDeletionStatus {
+  IN_PROGRESS
+  FAILED
+  COMPLETED
+}
+
+model UserDeletionLog {
+  id             String                 @id @default(uuid())
+  targetType     UserDeletionTargetType
+  targetId       String // students.id (code) for STUDENT, instructors.id (UUID) for INSTRUCTOR
+  authUserId     String? // Opaque Supabase Auth UUID for retry safety after dbDeleted = true
+  status         UserDeletionStatus     @default(IN_PROGRESS)
+  storageDeleted Boolean                @default(false)
+  dbDeleted      Boolean                @default(false)
+  authDeleted    Boolean                @default(false)
+  attemptCount   Int                    @default(1)
+  lastError      String?
+  requestedById  String // SuperAdmin ID (scalar, matching PlatformSetting.updatedById)
+  startedAt      DateTime               @default(now())
+  updatedAt      DateTime               @updatedAt
+  completedAt    DateTime?
+
+  @@unique([targetType, targetId])
+  @@index([status])
+  @@map("user_deletion_logs")
 }
 
 // ============================================
@@ -277,8 +382,8 @@ model WeekResourceSubmission {
   // lazy لـ Submission.status = SUBMITTED وقت شاشة الـ grading.
   lockedAt DateTime?
 
-  createdAt   DateTime           @default(now())
-  updatedAt   DateTime           @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   // Relations
   student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
@@ -427,10 +532,10 @@ enum SubmissionMode {
   FILE
   LINK
   TEXT
-   // لا يُستخدم للتسليم الحقيقي أبدًا. مخصص فقط لصف Submission "وهمي"
-   // بيتعمل تلقائيًا أول ما الـ Instructor يبدأ يقيّم Task من نوع
+  // لا يُستخدم للتسليم الحقيقي أبدًا. مخصص فقط لصف Submission "وهمي"
+  // بيتعمل تلقائيًا أول ما الـ Instructor يبدأ يقيّم Task من نوع
   // EXTERNAL لطالب معين (مفيش تسليم فعلي على المنصة أصلًا) - الغرض
-   // الوحيد منه إنه يدّي TaskGrade مكان يتعلّق عليه (submissionId).
+  // الوحيد منه إنه يدّي TaskGrade مكان يتعلّق عليه (submissionId).
   // fileUrl/externalLink/textContent كلهم null على الصف ده.
   EXTERNAL
 }
@@ -482,13 +587,13 @@ model Submission {
   // العمود موجود بس مش بيتغير من قيمته الافتراضية في مساره الحالي.
   status SubmissionStatus @default(SUBMITTED)
 
-  submittedAt DateTime @default(now()) @updatedAt
+  submittedAt DateTime  @default(now()) @updatedAt
   // Server timestamp of the student's last actual solution change
   // successfully persisted (null for legacy pre-migration rows and
   // synthetic EXTERNAL/placeholder rows). Never modified by locking,
   // auto-submit, unchanged re-saves, or instructor grading.
   lastSavedAt DateTime?
-  isLocked    Boolean  @default(false) // بيتفعّل وقت التقييم، بيمنع أي resubmit بعد كده
+  isLocked    Boolean   @default(false) // بيتفعّل وقت التقييم، بيمنع أي resubmit بعد كده
 
   // Student-activity tracking (instructor "new activity" indicators).
   // +1 (atomically, in the same upsert as the content write) ONLY when a
@@ -512,9 +617,9 @@ model Submission {
   createdAt DateTime @default(now())
 
   // Relations
-  student   Student    @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  task      Task       @relation(fields: [taskId], references: [id], onDelete: Cascade)
-  taskGrade TaskGrade? // BEGINNER 
+  student        Student                   @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  task           Task                      @relation(fields: [taskId], references: [id], onDelete: Cascade)
+  taskGrade      TaskGrade? // BEGINNER 
   activityReview SubmissionActivityReview?
 
   @@unique([studentId, taskId])
@@ -577,8 +682,8 @@ model TaskGrade {
   // "not submitted" (عقوبة -10)، حتى لو أصلاً فيه Submission حقيقي.
   markedInvalid Boolean @default(false)
 
-  createdAt    DateTime  @default(now())
-  updatedAt    DateTime  @updatedAt
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   // Relations
   submission  Submission       @relation(fields: [submissionId], references: [id], onDelete: Cascade)
@@ -670,7 +775,7 @@ model SessionFeedback {
   id        String   @id @default(uuid())
   sessionId String
   studentId String
-  rating    Int      // 1 - 10
+  rating    Int // 1 - 10
   comment   String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
@@ -845,13 +950,13 @@ model StudentInventory {
 model StudentItemColor {
   id          String   @id @default(uuid())
   studentId   String
-  itemId      String   // Item identifier, e.g. "top:theCaesar", "clothing:hoodie"
-  colorHex    String   // Normalized 6-character hex string (e.g. "c93305")
+  itemId      String // Item identifier, e.g. "top:theCaesar", "clothing:hoodie"
+  colorHex    String // Normalized 6-character hex string (e.g. "c93305")
   isCustom    Boolean  @default(false)
   purchasedAt DateTime @default(now())
 
   // Relations
-  student     Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
 
   @@unique([studentId, itemId, colorHex])
   @@map("student_item_colors")
