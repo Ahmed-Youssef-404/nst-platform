@@ -44,11 +44,6 @@ function createMockDb(seed?: {
 
     return {
         student: {
-            findUnique: async ({ where }) => {
-                maybeThrow();
-                const row = students.find((s) => s.email === where.email);
-                return row ? { id: row.id, status: row.status } : null;
-            },
             findMany: async ({ where, take }) => {
                 maybeThrow();
                 const target = where.email.equals.toLowerCase();
@@ -101,6 +96,8 @@ async function runTests() {
             { id: "NST1005", email: "Dup@nst.dev", status: "ACTIVE" },
             { id: "NST1006", email: "dup@NST.dev", status: "ACTIVE" },
             { id: "NST1007", email: "LegacyDeleted@NST.dev", status: "SOFT_DELETED" },
+            { id: "NST1008", email: "exact@nst.dev", status: "ACTIVE" },
+            { id: "NST1009", email: "Exact@NST.dev", status: "ACTIVE" },
         ],
     });
 
@@ -181,6 +178,18 @@ async function runTests() {
         reason: "ambiguous",
     });
 
+    // Regression: exact normalized match MUST still fail as ambiguous when
+    // another student record matches the same email with different casing.
+    const exactPlusMixedCaseStudent = await verifyAccountAccess(studentDb, {
+        authUserId: "auth-uuid-8",
+        email: "exact@nst.dev",
+        role: "student",
+    });
+    assert.deepStrictEqual(exactPlusMixedCaseStudent, {
+        allowed: false,
+        reason: "ambiguous",
+    });
+
     console.log("PASS 2: Student ACTIVE/SOFT_DELETED/DELETING/missing/legacy/ambiguous");
 
     // -----------------------------------------------------------------------
@@ -198,6 +207,15 @@ async function runTests() {
         await verifyAccountAccess(instructorDb, {
             authUserId: "inst-active",
             email: "inst@nst.dev",
+            role: "instructor",
+        }),
+        { allowed: true, role: "instructor", dbId: "inst-active", status: "ACTIVE" }
+    );
+
+    assert.deepStrictEqual(
+        await verifyAccountAccess(instructorDb, {
+            authUserId: "inst-active",
+            email: null,
             role: "instructor",
         }),
         { allowed: true, role: "instructor", dbId: "inst-active", status: "ACTIVE" }
@@ -250,6 +268,15 @@ async function runTests() {
 
     assert.deepStrictEqual(
         await verifyAccountAccess(superAdminDb, {
+            authUserId: "sa-1",
+            email: null,
+            role: "super_admin",
+        }),
+        { allowed: true, role: "super_admin", dbId: "sa-1" }
+    );
+
+    assert.deepStrictEqual(
+        await verifyAccountAccess(superAdminDb, {
             authUserId: "sa-missing",
             email: "admin@nst.dev",
             role: "super_admin",
@@ -269,6 +296,15 @@ async function runTests() {
             role: "unknown_role",
         }),
         { allowed: false, reason: "invalid_role" }
+    );
+
+    assert.deepStrictEqual(
+        await verifyAccountAccess(studentDb, {
+            authUserId: "auth-uuid-1",
+            email: null,
+            role: "student",
+        }),
+        { allowed: false, reason: "missing_email" }
     );
 
     assert.deepStrictEqual(

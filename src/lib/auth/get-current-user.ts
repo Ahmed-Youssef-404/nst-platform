@@ -36,13 +36,11 @@ export interface CurrentUser {
         }
 
         const email = normalizeEmail(user.email ?? "");
-        if (!email) {
-            return null;
-        }
 
             // Database status is the authoritative source of truth. A valid Supabase
             // JWT is rejected if the corresponding DB row is missing or not ACTIVE
-            // (for Students and Instructors).
+            // (for Students and Instructors). Role-specific email checks live inside
+            // verifyAccountAccess().
             const access = await verifyAccountAccess(prisma, {
                 authUserId: user.id,
                 email,

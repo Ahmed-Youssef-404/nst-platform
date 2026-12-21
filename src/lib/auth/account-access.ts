@@ -25,10 +25,6 @@ export function isValidUserRole(value: unknown): value is UserRole {
 
 export interface AccountAccessDb {
     student: {
-        findUnique: (args: {
-            where: { email: string };
-            select: { id: true; status: true };
-        }) => Promise<{ id: string; status: AccountStatus } | null>;
         findMany: (args: {
             where: { email: { equals: string; mode: "insensitive" } };
             select: { id: true; status: true };
@@ -88,29 +84,20 @@ async function resolveStudentRecordByEmail(
     | { kind: "missing" }
     | { kind: "ambiguous" }
 > {
-    // Fast exact match against the unique email index.
-    const exact = await db.student.findUnique({
-        where: { email: normalizedEmail },
-        select: { id: true, status: true },
-    });
-
-    if (exact) {
-        return { kind: "found", record: exact };
-    }
-
-    // Legacy safety net for rows stored with mixed casing. Fails closed if
-    // more than one row matches case-insensitively.
-    const legacy = await db.student.findMany({
+    // Single case-insensitive lookup (take: 2) ensures any collision between
+    // records differing only by letter casing is rejected even when an exact
+    // normalized match exists.
+    const matches = await db.student.findMany({
         where: { email: { equals: normalizedEmail, mode: "insensitive" } },
         select: { id: true, status: true },
         take: 2,
     });
 
-    if (legacy.length === 1) {
-        return { kind: "found", record: legacy[0] };
+    if (matches.length === 1) {
+        return { kind: "found", record: matches[0] };
     }
 
-    if (legacy.length > 1) {
+    if (matches.length > 1) {
         return { kind: "ambiguous" };
     }
 
@@ -129,13 +116,13 @@ export async function verifyAccountAccess(
         return { allowed: false, reason: "invalid_role" };
     }
 
-    const email = normalizeEmail(params.email ?? "");
-    if (!email) {
-        return { allowed: false, reason: "missing_email" };
-    }
-
     try {
         if (params.role === "student") {
+            const email = normalizeEmail(params.email ?? "");
+            if (!email) {
+                return { allowed: false, reason: "missing_email" };
+            }
+
             const resolved = await resolveStudentRecordByEmail(db, email);
 
             if (resolved.kind !== "found") {

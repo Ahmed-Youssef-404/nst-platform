@@ -24,6 +24,21 @@ export async function POST(
 ) {
     try {
         await requireRole(["student"]);
+    } catch (authError) {
+        const message = authError instanceof Error ? authError.message : "";
+        if (message.startsWith("Access denied.")) {
+            return NextResponse.json(
+                { success: false, error: "Forbidden." },
+                { status: 403 }
+            );
+        }
+        return NextResponse.json(
+            { success: false, error: "Unauthorized." },
+            { status: 401 }
+        );
+    }
+
+    try {
         const studentId = await getCurrentStudentId();
         if (!studentId) {
             return NextResponse.json(
@@ -95,11 +110,11 @@ export async function POST(
 
         revalidatePath("/student");
         return NextResponse.json({ success: true, data: resource });
-    } catch (error) {
+    } catch {
         return NextResponse.json(
             {
                 success: false,
-                error: error instanceof Error ? error.message : "Failed to upload deliverable.",
+                error: "Failed to upload deliverable.",
             },
             { status: 500 }
         );
