@@ -30,6 +30,9 @@ import {
     ArrowUp,
     ArrowDown,
     ArrowUpDown,
+    Trash2,
+    AlertTriangle,
+    Loader2,
 } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -48,8 +51,20 @@ import {
     SelectValue,
 } from "@/components/ui/select";
 import {
+    AlertDialog,
+    AlertDialogAction,
+    AlertDialogCancel,
+    AlertDialogContent,
+    AlertDialogDescription,
+    AlertDialogFooter,
+    AlertDialogHeader,
+    AlertDialogMedia,
+    AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
     createInstructorAction,
     createStudentAction,
+    deleteStudentAction,
 } from "@/lib/actions/user-management";
 import type {
     SuperAdminOverviewData,
@@ -78,6 +93,8 @@ export function SuperAdminOverviewView({ data }: { data: SuperAdminOverviewData 
     // null = default server order (newest enrolled first)
     const [studentSort, setStudentSort] = useState<StudentSortState | null>(null);
     const [instructorSearch, setInstructorSearch] = useState("");
+    const [studentToDelete, setStudentToDelete] = useState<SuperAdminStudentSummary | null>(null);
+    const [isDeletingStudent, setIsDeletingStudent] = useState(false);
 
     // Quick Stats
     const { stats, students, instructors, groups } = data;
@@ -525,7 +542,7 @@ export function SuperAdminOverviewView({ data }: { data: SuperAdminOverviewData 
                                                     sort={studentSort}
                                                     onSort={handleStudentSort}
                                                 />
-                                                <th className="px-4 py-3.5 text-right w-10"></th>
+                                                <th className="px-4 py-3.5 text-right w-24">Actions</th>
                                             </tr>
                                         </thead>
                                         <tbody className="divide-y divide-border/60 text-foreground dark:text-starlight-200">
@@ -610,7 +627,27 @@ export function SuperAdminOverviewView({ data }: { data: SuperAdminOverviewData 
                                                         </div>
                                                     </td>
                                                     <td className="px-4 py-3.5 text-right whitespace-nowrap">
-                                                        <ChevronRight className="size-4 text-muted-foreground dark:text-starlight-400 group-hover:text-gold-600 dark:group-hover:text-gold-300 group-hover:translate-x-0.5 transition-all inline" />
+                                                        <div className="inline-flex items-center justify-end gap-1.5">
+                                                            <Button
+                                                                type="button"
+                                                                variant="ghost"
+                                                                size="icon-sm"
+                                                                disabled={isDeletingStudent}
+                                                                aria-label={`Delete student ${s.name} (${s.id})`}
+                                                                title={`Delete ${s.name}`}
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    setStudentToDelete(s);
+                                                                }}
+                                                                onKeyDown={(e) => {
+                                                                    e.stopPropagation();
+                                                                }}
+                                                                className="text-muted-foreground hover:text-destructive hover:bg-destructive/10 dark:text-starlight-400 dark:hover:text-destructive"
+                                                            >
+                                                                <Trash2 className="size-4" />
+                                                            </Button>
+                                                            <ChevronRight className="size-4 text-muted-foreground dark:text-starlight-400 group-hover:text-gold-600 dark:group-hover:text-gold-300 group-hover:translate-x-0.5 transition-all inline" />
+                                                        </div>
                                                     </td>
                                                 </tr>
                                             ))}
@@ -736,6 +773,19 @@ export function SuperAdminOverviewView({ data }: { data: SuperAdminOverviewData 
                     <AccountCreationSection groups={groups} highlightTrigger={highlightTrigger} />
                 )}
             </div>
+
+            {studentToDelete && (
+                <DeleteStudentDialog
+                    key={studentToDelete.id}
+                    student={studentToDelete}
+                    onClose={() => setStudentToDelete(null)}
+                    onDeletingChange={setIsDeletingStudent}
+                    onDeleted={() => {
+                        setStudentToDelete(null);
+                        router.refresh();
+                    }}
+                />
+            )}
         </div>
     );
 }
@@ -1546,5 +1596,163 @@ function InstructorCreationForm() {
                 </form>
             </CardContent>
         </Card>
+    );
+}
+
+// ============================================
+// PERMANENT DELETE STUDENT DIALOG (5s countdown)
+// ============================================
+
+const DELETE_CONFIRMATION_COUNTDOWN_SECONDS = 5;
+
+function DeleteStudentDialog({
+    student,
+    onClose,
+    onDeletingChange,
+    onDeleted,
+}: {
+    student: SuperAdminStudentSummary;
+    onClose: () => void;
+    onDeletingChange: (deleting: boolean) => void;
+    onDeleted: () => void;
+}) {
+    const [countdown, setCountdown] = useState(DELETE_CONFIRMATION_COUNTDOWN_SECONDS);
+    const [isDeleting, setIsDeleting] = useState(false);
+    const [error, setError] = useState<string | null>(null);
+    const submittingRef = useRef(false);
+
+    useEffect(() => {
+        const timer = window.setInterval(() => {
+            setCountdown((prev) => {
+                if (prev <= 1) {
+                    window.clearInterval(timer);
+                    return 0;
+                }
+                return prev - 1;
+            });
+        }, 1000);
+
+        return () => window.clearInterval(timer);
+    }, []);
+
+    function handleOpenChange(open: boolean) {
+        if (!open && !submittingRef.current) {
+            onClose();
+        }
+    }
+
+    async function handleConfirmDelete() {
+        if (countdown > 0 || submittingRef.current) {
+            return;
+        }
+
+        submittingRef.current = true;
+        setIsDeleting(true);
+        setError(null);
+        onDeletingChange(true);
+
+        try {
+            const result = await deleteStudentAction(student.id);
+
+            if (!result.success) {
+                setError(result.error || "Failed to delete student. Please try again.");
+                showToast({
+                    title: "Deletion failed",
+                    description: result.error || "Could not permanently delete this student.",
+                    type: "error",
+                });
+                return;
+            }
+
+            const hasWarnings = result.data.warnings.length > 0;
+            showToast({
+                title: "Student permanently deleted",
+                description: hasWarnings
+                    ? `${student.name} (${student.id}) was deleted. Note: ${result.data.warnings.join(" ")}`
+                    : `${student.name} (${student.id}) and all associated data have been permanently deleted.`,
+                type: hasWarnings ? "warning" : "success",
+            });
+
+            onDeleted();
+        } catch (err) {
+            const message =
+                err instanceof Error ? err.message : "An unexpected error occurred.";
+            setError(message);
+            showToast({
+                title: "Deletion failed",
+                description: message,
+                type: "error",
+            });
+        } finally {
+            submittingRef.current = false;
+            setIsDeleting(false);
+            onDeletingChange(false);
+        }
+    }
+
+    return (
+        <AlertDialog open onOpenChange={handleOpenChange}>
+            <AlertDialogContent className="border-border/80 bg-space-900 text-starlight-100 shadow-3">
+                <AlertDialogHeader>
+                    <AlertDialogMedia className="bg-destructive/15 text-destructive border border-destructive/30">
+                        <AlertTriangle className="size-8" />
+                    </AlertDialogMedia>
+                    <AlertDialogTitle className="font-display text-xl font-bold text-starlight-100">
+                        Permanently Delete Student
+                    </AlertDialogTitle>
+                    <AlertDialogDescription className="space-y-3 text-sm text-starlight-300">
+                        <span className="flex flex-col gap-0.5 rounded-xl border border-gold-500/25 bg-space-950/70 px-3.5 py-2.5 text-left">
+                            <span className="font-semibold text-starlight-100">
+                                {student.name}
+                            </span>
+                            <span className="font-mono text-xs text-gold-400">
+                                ID: {student.id}
+                            </span>
+                        </span>
+                        <span className="block">
+                            Are you absolutely sure you want to delete this student?
+                        </span>
+                        <span className="block">
+                            This action will permanently delete the student&apos;s account, all associated database records, submissions, history, and uploaded files. Their Supabase Auth account will also be permanently deleted.
+                        </span>
+                        <span className="block font-semibold text-destructive">
+                            This action is irreversible. All associated data will be permanently lost.
+                        </span>
+                    </AlertDialogDescription>
+                </AlertDialogHeader>
+
+                {error && (
+                    <div className="rounded-xl border border-destructive/30 bg-destructive/10 px-3.5 py-2.5 text-xs font-medium text-destructive">
+                        {error}
+                    </div>
+                )}
+
+                <AlertDialogFooter>
+                    <AlertDialogCancel
+                        disabled={isDeleting}
+                        className="border-border/80 bg-space-850 text-starlight-200 hover:bg-space-800 hover:text-starlight-100"
+                    >
+                        Cancel
+                    </AlertDialogCancel>
+                    <AlertDialogAction
+                        variant="destructive"
+                        disabled={countdown > 0 || isDeleting}
+                        onClick={handleConfirmDelete}
+                        className="min-w-[180px] font-semibold disabled:!cursor-not-allowed"
+                    >
+                        {isDeleting ? (
+                            <>
+                                <Loader2 className="size-4 mr-1.5 animate-spin" />
+                                Deleting...
+                            </>
+                        ) : countdown > 0 ? (
+                            `Delete Permanently (${countdown}s)`
+                        ) : (
+                            "Delete Permanently"
+                        )}
+                    </AlertDialogAction>
+                </AlertDialogFooter>
+            </AlertDialogContent>
+        </AlertDialog>
     );
 }

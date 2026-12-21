@@ -242,6 +242,7 @@ export async function gradeSubmission(
                         id: true,
                         isBonus: true,
                         deadline: true,
+                        firstSolverClosed: true,
                         session: { select: { levelId: true } },
                     },
                 },
@@ -281,6 +282,10 @@ export async function gradeSubmission(
                 }
                 // Same student already received FIRST_SOLVER for this task: dedupe cleanly.
                 shouldAwardFirstSolver = false;
+            } else if (submission.task.firstSolverClosed) {
+                throw new Error(
+                    "First Solver bonus for this task is closed and cannot be awarded."
+                );
             } else {
                 if (now.getTime() < submission.task.deadline.getTime()) {
                     throw new Error(

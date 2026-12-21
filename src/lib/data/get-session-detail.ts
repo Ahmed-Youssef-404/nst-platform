@@ -248,6 +248,7 @@ export async function getSessionDetail(
                 title: t.title,
                 type: t.type,
                 closesAt: t.deadline,
+                firstSolverClosed: t.firstSolverClosed,
             })),
         }),
     ]);

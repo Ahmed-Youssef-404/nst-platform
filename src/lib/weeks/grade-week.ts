@@ -326,7 +326,7 @@ export async function suggestFirstSolvers(
             endDate: true,
             tasks: {
                 where: { type: "INTERNAL" },
-                select: { id: true, title: true, type: true },
+                select: { id: true, title: true, type: true, firstSolverClosed: true },
                 orderBy: { createdAt: "asc" },
             },
         },
@@ -340,6 +340,7 @@ export async function suggestFirstSolvers(
             title: t.title,
             type: t.type,
             closesAt: week.endDate,
+            firstSolverClosed: t.firstSolverClosed,
         })),
         now,
     });
@@ -417,6 +418,7 @@ export async function finalizeWeekGrading(
                         isBonus: true,
                         type: true,
                         allowedSubmissionMode: true,
+                        firstSolverClosed: true,
                     },
                 },
             },
@@ -547,6 +549,12 @@ export async function finalizeWeekGrading(
             if (existingAward) {
                 throw new Error(
                     `First Solver bonus for "${fsTask.title}" has already been awarded.`
+                );
+            }
+
+            if (fsTask.firstSolverClosed) {
+                throw new Error(
+                    `First Solver bonus for "${fsTask.title}" is closed and cannot be awarded.`
                 );
             }
 

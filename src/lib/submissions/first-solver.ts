@@ -175,6 +175,7 @@ export function rankTaskFirstSolverCandidates(params: {
     now: Date;
     submissions: FirstSolverCandidateRecord[];
     existingAward: ExistingFirstSolverAward | null;
+    firstSolverClosed?: boolean;
 }): RankedTaskFirstSolverResult {
     const {
         taskId,
@@ -185,6 +186,7 @@ export function rankTaskFirstSolverCandidates(params: {
         now,
         submissions,
         existingAward,
+        firstSolverClosed = false,
     } = params;
 
     const isClosed = now.getTime() >= closesAt.getTime();
@@ -229,6 +231,26 @@ export function rankTaskFirstSolverCandidates(params: {
                 excludedInvalidCount,
             },
             rankedCandidates: validCandidates,
+        };
+    }
+
+    if (firstSolverClosed) {
+        return {
+            suggestion: {
+                taskId,
+                taskTitle,
+                status: "NO_CANDIDATE",
+                isClosed,
+                closesAt,
+                suggestedStudentId: null,
+                suggestedStudentName: null,
+                submittedAt: null,
+                lastSavedAt: null,
+                awardedStudentId: null,
+                awardedStudentName: null,
+                excludedInvalidCount: 0,
+            },
+            rankedCandidates: [],
         };
     }
 
@@ -307,6 +329,7 @@ export async function computeTaskFirstSolverSuggestions(
             title: string;
             type: TaskTypeCode | string;
             closesAt: Date;
+            firstSolverClosed?: boolean;
         }[];
         now?: Date;
     }
@@ -417,6 +440,7 @@ export async function computeTaskFirstSolverSuggestions(
             now,
             submissions: submissionsByTaskId.get(task.id) ?? [],
             existingAward: awardByTaskId.get(task.id) ?? null,
+            firstSolverClosed: task.firstSolverClosed === true,
         });
         return result.suggestion;
     });
@@ -441,6 +465,7 @@ export async function getTaskFirstSolverContext(
             title: true,
             type: true,
             deadline: true,
+            firstSolverClosed: true,
             week: {
                 select: { id: true, groupId: true, endDate: true },
             },
@@ -499,6 +524,7 @@ export async function getTaskFirstSolverContext(
                 title: task.title,
                 type: task.type,
                 closesAt,
+                firstSolverClosed: task.firstSolverClosed,
             },
         ],
         now,
@@ -575,6 +601,14 @@ export async function confirmTaskFirstSolver(
         await lockRowsForUpdate(tx, "students", [input.studentId]);
 
         const now = getNow();
+        const txTask = await tx.task.findUnique({
+            where: { id: input.taskId },
+            select: { firstSolverClosed: true },
+        });
+        if (!txTask) {
+            throw new Error("Task not found.");
+        }
+
         const existingAward = await tx.sTTransaction.findFirst({
             where: {
                 reason: "FIRST_SOLVER",
@@ -600,6 +634,12 @@ export async function confirmTaskFirstSolver(
             }
             throw new Error(
                 "First Solver bonus for this task has already been awarded to another student."
+            );
+        }
+
+        if (txTask.firstSolverClosed) {
+            throw new Error(
+                "First Solver bonus for this task is closed and cannot be awarded."
             );
         }
 
